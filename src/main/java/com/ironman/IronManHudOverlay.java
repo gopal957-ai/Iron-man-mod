@@ -18,9 +18,19 @@ public class IronManHudOverlay {
         int charge = findCharge(client);
         int x = 12;
         int y = 12;
+        int w = 136;
+        int h = 28;
 
-        context.fill(x, y, x + 136, y + 28, 0x66001E3C);
-        context.drawBorder(x, y, 136, 28, 0xFF2CE8FF);
+        // Background
+        context.fill(x, y, x + w, y + h, 0x66001E3C);
+
+        // Holographic border (4 lines)
+        int border = 0xFF2CE8FF;
+        context.fill(x, y, x + w, y + 1, border);
+        context.fill(x, y + h - 1, x + w, y + h, border);
+        context.fill(x, y, x + 1, y + h, border);
+        context.fill(x + w - 1, y, x + w, y + h, border);
+
         context.drawTextWithShadow(client.textRenderer, "ARC REACTOR: " + charge + "%", x + 8, y + 6, 0x7CF6FF);
 
         int barWidth = (int) ((charge / 100.0) * 120);
