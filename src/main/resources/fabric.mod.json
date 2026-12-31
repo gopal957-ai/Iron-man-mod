@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "ironman",
+  "version": "1.0.0",
+  "name": "Iron Man Fabric Mod",
+  "description": "Iron Man mod for Minecraft 1.21.1 Fabric",
+  "authors": ["gopal957-ai"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.ironman.IronManMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
