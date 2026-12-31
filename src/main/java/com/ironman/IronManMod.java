@@ -1,10 +1,14 @@
 package com.ironman;
 
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.itemgroup.v1.ItemGroupEvents;
 import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry;
-import net.minecraft.command.argument.EnumArgumentType;
+import net.minecraft.command.CommandSource;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.NbtComponent;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.LivingEntity;
@@ -15,6 +19,7 @@ import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemGroups;
 import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
 import net.minecraft.particle.DustParticleEffect;
 import net.minecraft.particle.ParticleTypes;
 import net.minecraft.registry.Registries;
@@ -32,8 +37,12 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
+import org.joml.Vector3f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Arrays;
+import java.util.Locale;
 
 public class IronManMod implements ModInitializer {
     public static final String MOD_ID = "ironman";
@@ -48,6 +57,16 @@ public class IronManMod implements ModInitializer {
     public static SoundEvent GANTRY_STEP_SOUND;
     public static SoundEvent REACTOR_EMPTY_SOUND;
     public static SoundEvent HULKBUSTER_DEPLOY_SOUND;
+
+    private static final SuggestionProvider<net.minecraft.server.command.ServerCommandSource> SUIT_SUGGESTIONS =
+        (ctx, builder) -> CommandSource.suggestMatching(
+            Arrays.stream(SuitType.values()).map(Enum::name), builder
+        );
+
+    private static final SuggestionProvider<net.minecraft.server.command.ServerCommandSource> POWER_SUGGESTIONS =
+        (ctx, builder) -> CommandSource.suggestMatching(
+            Arrays.stream(PowerType.values()).map(Enum::name), builder
+        );
 
     @Override
     public void onInitialize() {
@@ -97,20 +116,30 @@ public class IronManMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
             dispatcher.register(CommandManager.literal("ironman")
                 .then(CommandManager.literal("deploy")
-                    .then(CommandManager.argument("suit", EnumArgumentType.enumArgument(SuitType.class))
+                    .then(CommandManager.argument("suit", StringArgumentType.word())
+                        .suggests(SUIT_SUGGESTIONS)
                         .executes(ctx -> {
                             ServerPlayerEntity player = ctx.getSource().getPlayerOrThrow();
-                            SuitType suit = ctx.getArgument("suit", SuitType.class);
+                            String raw = StringArgumentType.getString(ctx, "suit").toUpperCase(Locale.ROOT);
+                            SuitType suit = parseSuit(raw, player);
+                            if (suit == null) {
+                                return 0;
+                            }
                             triggerSuitAction(player, suit, false);
                             return 1;
                         })
                     )
                 )
                 .then(CommandManager.literal("power")
-                    .then(CommandManager.argument("power", EnumArgumentType.enumArgument(PowerType.class))
+                    .then(CommandManager.argument("power", StringArgumentType.word())
+                        .suggests(POWER_SUGGESTIONS)
                         .executes(ctx -> {
                             ServerPlayerEntity player = ctx.getSource().getPlayerOrThrow();
-                            PowerType power = ctx.getArgument("power", PowerType.class);
+                            String raw = StringArgumentType.getString(ctx, "power").toUpperCase(Locale.ROOT);
+                            PowerType power = parsePower(raw, player);
+                            if (power == null) {
+                                return 0;
+                            }
                             triggerPowerAction(player, power);
                             return 1;
                         })
@@ -127,20 +156,57 @@ public class IronManMod implements ModInitializer {
         );
     }
 
+    private static SuitType parseSuit(String name, ServerPlayerEntity player) {
+        try {
+            return SuitType.valueOf(name);
+        } catch (IllegalArgumentException e) {
+            player.sendMessage(Text.literal("Invalid suit: " + name), false);
+            return null;
+        }
+    }
+
+    private static PowerType parsePower(String name, ServerPlayerEntity player) {
+        try {
+            return PowerType.valueOf(name);
+        } catch (IllegalArgumentException e) {
+            player.sendMessage(Text.literal("Invalid power: " + name), false);
+            return null;
+        }
+    }
+
+    private static int getSuitEnergyCost(SuitType suit) {
+        return switch (suit.name()) {
+            case "MARK_3" -> 15;
+            case "MARK_15" -> 20;
+            case "MARK_85", "MARK_86" -> 25;
+            case "HULKBUSTER" -> 45;
+            default -> 20;
+        };
+    }
+
+    private static String getSuitDeployMode(SuitType suit) {
+        return switch (suit.name()) {
+            case "MARK_3", "MARK_15" -> "GANTRY";
+            case "HULKBUSTER" -> "MECH";
+            default -> "NANOTECH";
+        };
+    }
+
     public static void triggerSuitAction(PlayerEntity player, SuitType suit, boolean fromClientMenu) {
         World world = player.getWorld();
         if (world.isClient) {
             return;
         }
 
-        ItemStack reactor = findChargedReactor(player, suit.getEnergyCost());
+        int cost = getSuitEnergyCost(suit);
+        ItemStack reactor = findChargedReactor(player, cost);
         if (reactor.isEmpty()) {
             world.playSound(null, player.getBlockPos(), REACTOR_EMPTY_SOUND, SoundCategory.PLAYERS, 1.0f, 1.0f);
-            player.sendMessage(Text.literal("Arc Reactor charge kam hai (" + suit.getEnergyCost() + " chahiye)."), true);
+            player.sendMessage(Text.literal("Arc Reactor charge kam hai (" + cost + " chahiye)."), true);
             return;
         }
 
-        ArcReactorItem.consumeCharge(reactor, suit.getEnergyCost());
+        consumeReactorCharge(reactor, cost);
 
         if (suit == SuitType.HULKBUSTER) {
             HulkbusterEntity mech = HULKBUSTER_ENTITY.create(world);
@@ -156,10 +222,11 @@ public class IronManMod implements ModInitializer {
         }
 
         equipArmorPlaceholder(player, suit);
-        SoundEvent sound = switch (suit.getDeployMode()) {
-            case NANOTECH -> NANOTECH_DEPLOY_SOUND;
-            case GANTRY -> GANTRY_STEP_SOUND;
-            case MECH -> HULKBUSTER_DEPLOY_SOUND;
+        String mode = getSuitDeployMode(suit);
+        SoundEvent sound = switch (mode) {
+            case "GANTRY" -> GANTRY_STEP_SOUND;
+            case "MECH" -> HULKBUSTER_DEPLOY_SOUND;
+            default -> NANOTECH_DEPLOY_SOUND;
         };
         world.playSound(null, player.getBlockPos(), sound, SoundCategory.PLAYERS, 1.0f, 1.0f);
         spawnParticles(world, player, fromClientMenu ? 18 : 12);
@@ -172,14 +239,15 @@ public class IronManMod implements ModInitializer {
             return;
         }
 
-        ItemStack reactor = findChargedReactor(player, power.getEnergyCost());
+        int cost = power.getEnergyCost();
+        ItemStack reactor = findChargedReactor(player, cost);
         if (reactor.isEmpty()) {
             world.playSound(null, player.getBlockPos(), REACTOR_EMPTY_SOUND, SoundCategory.PLAYERS, 1.0f, 1.0f);
-            player.sendMessage(Text.literal("Arc Reactor charge kam hai (" + power.getEnergyCost() + " chahiye)."), true);
+            player.sendMessage(Text.literal("Arc Reactor charge kam hai (" + cost + " chahiye)."), true);
             return;
         }
 
-        ArcReactorItem.consumeCharge(reactor, power.getEnergyCost());
+        consumeReactorCharge(reactor, cost);
 
         switch (power) {
             case REPULSOR -> {
@@ -241,8 +309,8 @@ public class IronManMod implements ModInitializer {
             ? range
             : start.distanceTo(hit.getPos());
 
-        DustParticleEffect blueCore = new DustParticleEffect(0x1EE8FF, 1.8f);
-        DustParticleEffect outerGlow = new DustParticleEffect(0x0077FF, 2.5f);
+        DustParticleEffect blueCore = new DustParticleEffect(new Vector3f(0.12f, 0.91f, 1.0f), 1.8f);
+        DustParticleEffect outerGlow = new DustParticleEffect(new Vector3f(0.0f, 0.47f, 1.0f), 2.5f);
 
         for (double d = 0.6; d <= actualDist; d += step) {
             Vec3d p = start.add(dir.multiply(d));
@@ -315,17 +383,35 @@ public class IronManMod implements ModInitializer {
     }
 
     private static void equipArmorPlaceholder(PlayerEntity player, SuitType suit) {
-        player.sendMessage(Text.literal("Deploying " + suit.name() + " (" + suit.getDeployMode() + ")"), false);
+        player.sendMessage(Text.literal("Deploying " + suit.name() + " (" + getSuitDeployMode(suit) + ")"), false);
+    }
+
+    public static int getReactorCharge(ItemStack stack) {
+        NbtComponent custom = stack.get(DataComponentTypes.CUSTOM_DATA);
+        if (custom == null) {
+            return 100;
+        }
+        NbtCompound nbt = custom.copyNbt();
+        return nbt.contains("Charge") ? nbt.getInt("Charge") : 100;
+    }
+
+    public static void consumeReactorCharge(ItemStack stack, int amount) {
+        int current = getReactorCharge(stack);
+        int next = Math.max(0, current - amount);
+        NbtComponent custom = stack.get(DataComponentTypes.CUSTOM_DATA);
+        NbtCompound nbt = custom != null ? custom.copyNbt() : new NbtCompound();
+        nbt.putInt("Charge", next);
+        stack.set(DataComponentTypes.CUSTOM_DATA, NbtComponent.of(nbt));
     }
 
     private static ItemStack findChargedReactor(PlayerEntity player, int neededCharge) {
         for (ItemStack stack : player.getInventory().main) {
-            if (stack.getItem() instanceof ArcReactorItem && ArcReactorItem.getCharge(stack) >= neededCharge) {
+            if (stack.getItem() instanceof ArcReactorItem && getReactorCharge(stack) >= neededCharge) {
                 return stack;
             }
         }
         for (ItemStack stack : player.getInventory().offHand) {
-            if (stack.getItem() instanceof ArcReactorItem && ArcReactorItem.getCharge(stack) >= neededCharge) {
+            if (stack.getItem() instanceof ArcReactorItem && getReactorCharge(stack) >= neededCharge) {
                 return stack;
             }
         }
