@@ -7,20 +7,30 @@ import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRe
 import net.minecraft.command.argument.EnumArgumentType;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.SpawnGroup;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemGroups;
 import net.minecraft.item.ItemStack;
+import net.minecraft.particle.DustParticleEffect;
 import net.minecraft.particle.ParticleTypes;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.Registry;
 import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvent;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,6 +41,7 @@ public class IronManMod implements ModInitializer {
 
     public static Item ARC_REACTOR;
     public static EntityType<HulkbusterEntity> HULKBUSTER_ENTITY;
+    public static EntityType<MissileEntity> MISSILE_ENTITY;
 
     public static SoundEvent NANOTECH_DEPLOY_SOUND;
     public static SoundEvent SUIT_RETRACT_SOUND;
@@ -59,6 +70,14 @@ public class IronManMod implements ModInitializer {
         );
         FabricDefaultAttributeRegistry.register(HULKBUSTER_ENTITY, HulkbusterEntity.createAttributes());
 
+        MISSILE_ENTITY = Registry.register(
+            Registries.ENTITY_TYPE,
+            Identifier.of(MOD_ID, "shoulder_missile"),
+            EntityType.Builder.<MissileEntity>create(MissileEntity::new, SpawnGroup.MISC)
+                .dimensions(0.35f, 0.35f)
+                .build()
+        );
+
         NANOTECH_DEPLOY_SOUND = registerSound("nanotech_deploy");
         SUIT_RETRACT_SOUND = registerSound("suit_retract");
         GANTRY_STEP_SOUND = registerSound("gantry_step");
@@ -83,6 +102,16 @@ public class IronManMod implements ModInitializer {
                             ServerPlayerEntity player = ctx.getSource().getPlayerOrThrow();
                             SuitType suit = ctx.getArgument("suit", SuitType.class);
                             triggerSuitAction(player, suit, false);
+                            return 1;
+                        })
+                    )
+                )
+                .then(CommandManager.literal("power")
+                    .then(CommandManager.argument("power", EnumArgumentType.enumArgument(PowerType.class))
+                        .executes(ctx -> {
+                            ServerPlayerEntity player = ctx.getSource().getPlayerOrThrow();
+                            PowerType power = ctx.getArgument("power", PowerType.class);
+                            triggerPowerAction(player, power);
                             return 1;
                         })
                     )
@@ -137,6 +166,134 @@ public class IronManMod implements ModInitializer {
         player.sendMessage(Text.literal(suit.name() + " equip ho gaya."), true);
     }
 
+    public static void triggerPowerAction(ServerPlayerEntity player, PowerType power) {
+        World world = player.getWorld();
+        if (!(world instanceof ServerWorld serverWorld)) {
+            return;
+        }
+
+        ItemStack reactor = findChargedReactor(player, power.getEnergyCost());
+        if (reactor.isEmpty()) {
+            world.playSound(null, player.getBlockPos(), REACTOR_EMPTY_SOUND, SoundCategory.PLAYERS, 1.0f, 1.0f);
+            player.sendMessage(Text.literal("Arc Reactor charge kam hai (" + power.getEnergyCost() + " chahiye)."), true);
+            return;
+        }
+
+        ArcReactorItem.consumeCharge(reactor, power.getEnergyCost());
+
+        switch (power) {
+            case REPULSOR -> {
+                spawnBlueBeam(serverWorld, player, 18.0, 0.35, 8.0f);
+                applyBeamKnockback(serverWorld, player, 18.0, 1.4);
+                world.playSound(null, player.getBlockPos(), NANOTECH_DEPLOY_SOUND, SoundCategory.PLAYERS, 1.0f, 1.35f);
+            }
+            case UNIBEAM -> {
+                spawnBlueBeam(serverWorld, player, 32.0, 0.65, 16.0f);
+                applyBeamKnockback(serverWorld, player, 32.0, 2.2);
+                Vec3d back = player.getRotationVec(1.0f).multiply(-0.35);
+                player.addVelocity(back.x, 0.05, back.z);
+                player.velocityModified = true;
+                world.playSound(null, player.getBlockPos(), HULKBUSTER_DEPLOY_SOUND, SoundCategory.PLAYERS, 1.2f, 0.85f);
+            }
+            case MISSILES -> {
+                launchShoulderMissiles(serverWorld, player);
+                world.playSound(null, player.getBlockPos(), NANOTECH_DEPLOY_SOUND, SoundCategory.PLAYERS, 1.1f, 0.75f);
+            }
+            case FLIGHT_BOOST -> {
+                Vec3d look = player.getRotationVec(1.0f).normalize().multiply(1.85);
+                player.setVelocity(look.x, Math.max(0.45, look.y + 0.35), look.z);
+                player.velocityModified = true;
+                serverWorld.spawnParticles(ParticleTypes.SOUL_FIRE_FLAME, player.getX(), player.getY() + 0.5, player.getZ(), 24, 0.35, 0.25, 0.35, 0.08);
+                world.playSound(null, player.getBlockPos(), GANTRY_STEP_SOUND, SoundCategory.PLAYERS, 1.1f, 1.4f);
+            }
+            case SHIELD -> {
+                player.addStatusEffect(new StatusEffectInstance(StatusEffects.RESISTANCE, 120, 2, false, false, true));
+                player.addStatusEffect(new StatusEffectInstance(StatusEffects.ABSORPTION, 120, 1, false, false, true));
+                for (int i = 0; i < 36; i++) {
+                    double angle = (2 * Math.PI * i) / 36.0;
+                    double px = player.getX() + Math.cos(angle) * 1.3;
+                    double pz = player.getZ() + Math.sin(angle) * 1.3;
+                    serverWorld.spawnParticles(ParticleTypes.ELECTRIC_SPARK, px, player.getY() + 1.1, pz, 1, 0, 0, 0, 0.02);
+                }
+                world.playSound(null, player.getBlockPos(), SUIT_RETRACT_SOUND, SoundCategory.PLAYERS, 1.0f, 1.2f);
+            }
+        }
+    }
+
+    private static void spawnBlueBeam(
+        ServerWorld world,
+        ServerPlayerEntity player,
+        double range,
+        double step,
+        float damage
+    ) {
+        Vec3d start = player.getEyePos().add(0, -0.25, 0);
+        Vec3d dir = player.getRotationVec(1.0f).normalize();
+        Vec3d end = start.add(dir.multiply(range));
+
+        BlockHitResult hit = world.raycast(new RaycastContext(
+            start, end,
+            RaycastContext.ShapeType.OUTLINE,
+            RaycastContext.FluidHandling.NONE,
+            player
+        ));
+        double actualDist = hit.getType() == HitResult.Type.MISS
+            ? range
+            : start.distanceTo(hit.getPos());
+
+        DustParticleEffect blueCore = new DustParticleEffect(0x1EE8FF, 1.8f);
+        DustParticleEffect outerGlow = new DustParticleEffect(0x0077FF, 2.5f);
+
+        for (double d = 0.6; d <= actualDist; d += step) {
+            Vec3d p = start.add(dir.multiply(d));
+            world.spawnParticles(blueCore, p.x, p.y, p.z, 2, 0.04, 0.04, 0.04, 0.0);
+            world.spawnParticles(outerGlow, p.x, p.y, p.z, 2, 0.12, 0.12, 0.12, 0.01);
+            if (((int) (d * 10)) % 12 == 0) {
+                world.spawnParticles(ParticleTypes.ELECTRIC_SPARK, p.x, p.y, p.z, 2, 0.08, 0.08, 0.08, 0.04);
+            }
+        }
+
+        Box beamBox = new Box(start, start.add(dir.multiply(actualDist))).expand(1.1);
+        for (LivingEntity target : world.getEntitiesByClass(
+            LivingEntity.class, beamBox, e -> e != player && e.isAlive()
+        )) {
+            target.damage(world.getDamageSources().playerAttack(player), damage);
+        }
+    }
+
+    private static void applyBeamKnockback(
+        ServerWorld world,
+        ServerPlayerEntity player,
+        double range,
+        double strength
+    ) {
+        Vec3d dir = player.getRotationVec(1.0f).normalize();
+        Box box = player.getBoundingBox().stretch(dir.multiply(range)).expand(1.4);
+        for (LivingEntity target : world.getEntitiesByClass(
+            LivingEntity.class, box, e -> e != player && e.isAlive()
+        )) {
+            target.addVelocity(dir.x * strength, 0.35, dir.z * strength);
+            target.velocityModified = true;
+        }
+    }
+
+    private static void launchShoulderMissiles(ServerWorld world, ServerPlayerEntity player) {
+        Vec3d look = player.getRotationVec(1.0f).normalize();
+        Vec3d right = look.crossProduct(new Vec3d(0, 1, 0)).normalize();
+
+        double[] sides = {-0.95, 0.95};
+        for (double side : sides) {
+            MissileEntity missile = new MissileEntity(world, player);
+            double sx = player.getX() + right.x * side + look.x * 0.6;
+            double sy = player.getY() + 1.55 + look.y * 0.4;
+            double sz = player.getZ() + right.z * side + look.z * 0.6;
+            missile.refreshPositionAndAngles(sx, sy, sz, player.getYaw(), player.getPitch());
+            missile.setVelocity(look.x * 2.4, look.y * 2.4 + 0.12, look.z * 2.4);
+            world.spawnEntity(missile);
+            world.spawnParticles(ParticleTypes.SMOKE, sx, sy, sz, 10, 0.15, 0.15, 0.15, 0.04);
+        }
+    }
+
     public static void retractSuit(PlayerEntity player) {
         World world = player.getWorld();
         if (world.isClient) {
@@ -158,7 +315,6 @@ public class IronManMod implements ModInitializer {
     }
 
     private static void equipArmorPlaceholder(PlayerEntity player, SuitType suit) {
-        // Armor item registry jodne ke baad yahan SuitType ke hisab se pieces lagayenge.
         player.sendMessage(Text.literal("Deploying " + suit.name() + " (" + suit.getDeployMode() + ")"), false);
     }
 
@@ -177,7 +333,7 @@ public class IronManMod implements ModInitializer {
     }
 
     private static void spawnParticles(World world, PlayerEntity player, int count) {
-        if (world instanceof net.minecraft.server.world.ServerWorld serverWorld) {
+        if (world instanceof ServerWorld serverWorld) {
             serverWorld.spawnParticles(
                 ParticleTypes.ELECTRIC_SPARK,
                 player.getX(),
